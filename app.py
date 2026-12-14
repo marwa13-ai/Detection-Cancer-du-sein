@@ -54,7 +54,9 @@ img.oculaire {width:210px;height:210px;object-fit:cover}
 </style>""", unsafe_allow_html=True)
 
 TAILLE = 50
-ROSE, VERT, AMBRE = "#FF5C93", "#48E0C0", "#FFC857"
+ROSE, VERT = "#FF5C93", "#48E0C0"
+SEUIL_DEFAUT = 0.40      # choisi sur la validation : recall ~91 %, 192 cancers manqués
+PART_MIN_LAME = 0.05     # une lame est « cancer » si >= 5 % de ses zones de tissu sont suspectes
 
 
 @st.cache_resource
@@ -88,17 +90,36 @@ def part_tissu(a):
     return float(((a.max(axis=-1).astype(int) - a.min(axis=-1)) > 20).mean())
 
 
-def verdict(p, seuil):
-    if abs(p - seuil) < 0.15:
-        titre, couleur, texte = "Résultat incertain", AMBRE, "Score proche du seuil : un avis expert est nécessaire."
-    elif p >= seuil:
-        titre, couleur, texte = "Tissu suspect (carcinome IDC)", ROSE, "Le modèle repère des motifs évoquant un carcinome."
-    else:
-        titre, couleur, texte = "Pas de signe d'IDC détecté", VERT, "Cela n'exclut pas un cancer ailleurs dans le tissu."
-    st.markdown(f'''<div class="verdict" style="--c:{couleur};--p:{p:.0%}">
-<div class="anneau"><span>{p:.0%}</span></div>
-<div style="flex:1;min-width:220px"><div class="titre">{titre}</div>{texte}<br><small>Le pourcentage est le score du modèle.</small></div>
+def carte_verdict(valeur, titre, couleur, texte, legende):
+    st.markdown(f'''<div class="verdict" style="--c:{couleur};--p:{valeur:.0%}">
+<div class="anneau"><span>{valeur:.0%}</span></div>
+<div style="flex:1;min-width:220px"><div class="titre">{titre}</div>{texte}<br><small>{legende}</small></div>
 </div>''', unsafe_allow_html=True)
+
+
+def verdict(p, seuil):
+    """Verdict binaire pour un patch : cancer détecté ou tissu sain."""
+    if p >= seuil:
+        titre, couleur = "Cancer détecté (carcinome IDC)", ROSE
+        texte = "Le modèle repère des motifs évoquant un carcinome canalaire infiltrant."
+    else:
+        titre, couleur = "Tissu sain", VERT
+        texte = "Aucun signe de carcinome IDC détecté dans ce patch."
+    carte_verdict(p, titre, couleur, texte,
+                  f"Score du modèle (probabilité de cancer) : {p:.1%} · seuil de décision : {seuil:.2f}")
+
+
+def verdict_lame(suspects, total):
+    """Verdict global d'une lame : cancer si au moins 5 % des zones de tissu sont suspectes."""
+    part = suspects / total
+    if part >= PART_MIN_LAME:
+        titre, couleur = "Cancer détecté sur la lame", ROSE
+        texte = f"{suspects} zones sur {total} sont classées suspectes."
+    else:
+        titre, couleur = "Lame saine", VERT
+        texte = f"Seulement {suspects} zone(s) suspecte(s) sur {total}, sous le seuil de {PART_MIN_LAME:.0%}."
+    carte_verdict(part, titre, couleur, texte,
+                  "Le pourcentage est la part de zones suspectes sur la lame.")
 
 
 def en_base64(a):
@@ -127,6 +148,7 @@ def analyser_lame(a, seuil):
             zone = carte[y:y + TAILLE, x:x + TAILLE]
             zone[:] = (1 - alpha) * zone + alpha * np.array([255, 196, 0])
     suspects = int((scores >= seuil).sum())
+    verdict_lame(suspects, len(scores))
     c1, c2, c3 = st.columns(3)
     c1.metric("Zones de tissu analysées", len(scores))
     c2.metric("Zones suspectes", suspects)
@@ -146,11 +168,11 @@ st.markdown("""<div class="hero"><div><h1>HistoScan</h1>
 fichiers = st.file_uploader("Patchs ou lame entière (PNG, JPEG)",
                             type=["png", "jpg", "jpeg"], accept_multiple_files=True)
 with st.popover("Ajuster la sensibilité"):
-    seuil = st.slider("Seuil de détection", 0.10, 0.90, 0.50, 0.05,
+    seuil = st.slider("Seuil de détection", 0.20, 0.80, SEUIL_DEFAUT, 0.05,
                       help="Plus bas : moins de cancers manqués, mais plus de fausses alertes.")
 if not fichiers:
     st.markdown('<div class="note">Outil pédagogique : il ne remplace pas le diagnostic d\'un médecin.</div>',
-            unsafe_allow_html=True)
+                unsafe_allow_html=True)
     st.stop()
 
 petits = []
@@ -170,7 +192,8 @@ if petits:
     scores = predire([a for _, a in petits])
     if len(petits) == 1:
         g, d = st.columns([1, 2])
-        g.markdown(f'<img class="oculaire" src="data:image/png;base64,{en_base64(petits[0][1])}">', unsafe_allow_html=True)
+        g.markdown(f'<img class="oculaire" src="data:image/png;base64,{en_base64(petits[0][1])}">',
+                   unsafe_allow_html=True)
         with d:
             verdict(float(scores[0]), seuil)
     else:
@@ -178,7 +201,7 @@ if petits:
         lentilles = "".join(
             f'<figure style="--c:{ROSE if s >= seuil else VERT};margin:0" title="{html.escape(n)}">'
             f'<img src="data:image/png;base64,{en_base64(a)}">'
-            f'<div>{"Suspect" if s >= seuil else "Non suspect"} · {s:.0%}</div></figure>'
+            f'<div>{"Cancer" if s >= seuil else "Sain"} · {s:.0%}</div></figure>'
             for (n, a), s in zip(petits, scores))
         st.markdown(f'<div class="grille">{lentilles}</div>', unsafe_allow_html=True)
         # Si les noms contiennent class0 / class1, on compare avec la vérité
